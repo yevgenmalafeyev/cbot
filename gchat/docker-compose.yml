@@ -1,0 +1,38 @@
+name: cbot-gchat
+
+# One service per bot on Google Chat. Each has its own Cloud project, key,
+# Pub/Sub subscription and channel token; the code is the same image. To add a
+# bot, copy the mybot block under its own name and point it at its own files.
+#
+# The bridge joins cbot's compose network to reach core's internal listener
+# (http://core:8791) and needs no port of its own.
+
+x-bridge: &bridge
+  build: .
+  image: cbot-gchat
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 128
+  mem_limit: 256m
+  cpus: 0.25
+  networks: [cbot]
+  environment:
+    TZ: Europe/Lisbon
+
+services:
+  mybot:
+    <<: *bridge
+    container_name: cbot-gchat-mybot
+    env_file: /opt/cbot/gchat/mybot.env
+    volumes:
+      - /opt/cbot/gchat/mybot.credentials.json:/secrets/credentials.json:ro
+      - /opt/cbot/data/gchat/mybot:/data
+
+networks:
+  cbot:
+    external: true
+    name: cbot_default

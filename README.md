@@ -42,8 +42,8 @@ exactly one Telegram account: yours.
   asked once. Work asked for by the team cannot touch your mailboxes or stored
   secrets until you send `/trust <id>` for that chat.
 - **Google Chat.** A bot can also talk with your team in a Google Workspace
-  through a bridge, a separate program that is not part of this repository
-  (`core/src/channel.ts` is the door it uses); you are recognised there by
+  through a bridge, one small container per bot ([`gchat/`](gchat/README.md);
+  `core/src/channel.ts` is the door it uses). You are recognised there by
   `OWNER_EMAILS`.
 - **Pages.** A bot can publish a report or a small site at an unguessable
   address (`publish_page`), good for 30 days.
@@ -87,6 +87,7 @@ Two containers, on purpose:
 | `core/` | Control plane (TypeScript): Telegram, task queue, approvals, encrypted secret store, the public link gateway. Holds every credential. |
 | `box/` | The bots' computer (Debian, XFCE, Chrome, Claude CLI). `boxd/` is the daemon core talks to, `mcp/` the tool server each Claude session gets, `bin/cbot-display` the per-bot virtual screens. |
 | `deploy/` | Host firewall, nginx vhost, deployment notes, optional exit proxy. |
+| `gchat/` | The optional Google Chat bridge: its own image and compose project, one container per bot that is on Google Chat. |
 
 Agents are root inside the box and read the open web, so the box is treated
 as hostile: the bot tokens, the secret store and its key live in `core`, which

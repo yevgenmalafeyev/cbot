@@ -36,12 +36,12 @@ Restarting `core` interrupts running tasks (the owner is told). Recreating
 
 ## Google Chat bridges
 
-A bot on Google Chat needs a bridge: a small separate program per bot that
-speaks Google's APIs, holds the Google key, and talks to core's internal
-listener over the `/channel/*` endpoints in `core/src/channel.ts`, with the
-token you get from `/channel add gchat` in the bot's Telegram chat. The bridge
-is not part of this repository. Deploying core does not touch a bridge; it
-reconnects by itself when core restarts.
+A bot on Google Chat has a bridge container beside core, built from `gchat/`
+(its own compose project on the `cbot_default` network). Per bot:
+`/opt/cbot/gchat/<slug>.env` and `<slug>.credentials.json` (mode 600), state
+under `/opt/cbot/data/gchat/<slug>`. Deploying core does not touch the bridges
+and the other way round; a bridge reconnects by itself when core restarts.
+See [`gchat/README.md`](../gchat/README.md).
 
 `OWNER_EMAILS` in `/opt/cbot/.env` (comma-separated) names the owner on
 those services by the email the bridge reports: a person with one of these
