@@ -1,11 +1,14 @@
-import { bots } from './db.js';
+import { bots, events } from './db.js';
 import { box } from './box.js';
 import { startBot, stopAll } from './telegram.js';
 import { startGateway } from './gateway.js';
 import { startInternal } from './internal.js';
-import { recoverAfterRestart, startRequestLoops } from './agent.js';
+import { recoverAfterRestart, startRequestLoops, startTeamLoops } from './agent.js';
 import { startScheduler } from './schedule.js';
 import { startMailWatcher } from './mail.js';
+import { provisionMissing } from './mailbox.js';
+import { startUsagePoller } from './usage.js';
+import { send } from './channel.js';
 
 async function waitForBox(): Promise<void> {
   for (let i = 0; ; i++) {
@@ -22,8 +25,15 @@ async function main() {
   await waitForBox();
   await recoverAfterRestart();
   startRequestLoops();
+  startTeamLoops();
   startScheduler();
   startMailWatcher();
+  startUsagePoller((text) => {
+    const main = bots.ensureMain();
+    send(main.id, text).catch((e) => console.error('[usage] warning:', e));
+    events.add(main.id, `You sent the owner this usage warning (core's twelve-hourly check):\n${text}`);   // so the bot knows what they may answer to
+  });
+  provisionMissing().catch((e) => console.error('[mailbox]', e));
   console.log('[core] ready');
 }
 

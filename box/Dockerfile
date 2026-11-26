@@ -32,6 +32,14 @@ RUN npm install -g @anthropic-ai/claude-code
 # SVG renderer for the bots' profile pictures (kept as its own layer so adding it does not rebuild the desktop)
 RUN apt-get update && apt-get install -y --no-install-recommends librsvg2-bin && rm -rf /var/lib/apt/lists/*
 
+# Fonts metric-compatible with Calibri (Carlito) and Cambria (Caladea), so documents and PDFs made for Office keep
+# their layout. A bot once installed Carlito by hand; it belongs in the image.
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-crosextra-carlito fonts-crosextra-caladea && rm -rf /var/lib/apt/lists/*
+
+# img2pdf: a label or form that comes as an image becomes the PDF the owner prints (the bots have no printer; the
+# prompt tells them to send a PDF instead). ImageMagick's policy in Debian refuses to write PDFs.
+RUN apt-get update && apt-get install -y --no-install-recommends img2pdf && rm -rf /var/lib/apt/lists/*
+
 # The bots work as `bot` with passwordless sudo: root in practice, but the
 # Claude CLI refuses --dangerously-skip-permissions when started as root.
 RUN useradd -m -u 1000 -s /bin/bash bot \
@@ -42,6 +50,8 @@ COPY bin/ /usr/local/bin/
 COPY boxd/ /opt/cbot/boxd/
 COPY mcp/ /opt/cbot/mcp/
 COPY skel/ /opt/cbot/skel/
+# Built-in skills: listed for every bot next to its own and the shared ones (boxd GET /skills), read-only.
+COPY skills/ /opt/cbot/skills/
 RUN chmod +x /usr/local/bin/* \
  && cd /opt/cbot/mcp && npm install --omit=dev --no-audit --no-fund
 

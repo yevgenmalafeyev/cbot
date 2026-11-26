@@ -75,8 +75,14 @@ const routes = {
   // Start a process as `bot` and stream its stdout back line by line. The last
   // line is always {"type":"cbot_exit",...}. If core drops the connection the
   // process is killed, so nothing keeps running unobserved.
+  //
+  // keepOpen: stdin stays open after the first input, for a Claude session
+  // that takes its turns over stdin (--input-format stream-json) and so is
+  // started once per conversation, not once per turn. Later input comes
+  // through /send, /close ends it. A ping line keeps the quiet stretches
+  // between turns from looking like a stalled response to core.
   'POST /run': async (req, res) => {
-    const { id, cmd = 'claude', args = [], cwd = BOT_HOME, env = {}, stdin = '' } = await readJson(req);
+    const { id, cmd = 'claude', args = [], cwd = BOT_HOME, env = {}, stdin = '', keepOpen = false } = await readJson(req);
     if (!id || runs.has(id)) return send(res, 409, { error: 'bad or duplicate run id' });
     fs.mkdirSync(cwd, { recursive: true });
     fs.chownSync(cwd, BOT_UID, BOT_GID);
@@ -89,18 +95,42 @@ const routes = {
     res.flushHeaders();   // a quiet command must not look like a dead connection to the caller
     let stderrTail = '';
     child.stderr.on('data', (c) => { stderrTail = (stderrTail + c).slice(-4000); });
-    child.stdout.pipe(res, { end: false });
+    // whole lines only, so a ping or the exit record never lands inside one
+    let out = '';
+    child.stdout.on('data', (c) => {
+      out += c;
+      const i = out.lastIndexOf('\n');
+      if (i >= 0) { res.write(out.slice(0, i + 1)); out = out.slice(i + 1); }
+    });
     child.stdin.on('error', () => {});
-    child.stdin.end(stdin);
+    if (keepOpen) { if (stdin) child.stdin.write(stdin); } else child.stdin.end(stdin);
+    const ping = keepOpen ? setInterval(() => { if (!res.writableEnded) res.write('{"type":"cbot_ping"}\n'); }, 60_000) : null;
     let done = false;
     const finish = (code, signal, error) => {
       if (done) return; done = true;
+      if (ping) clearInterval(ping);
       runs.delete(id);
-      res.end('\n' + JSON.stringify({ type: 'cbot_exit', code, signal, error, stderr: stderrTail }) + '\n');
+      res.end((out ? out + '\n' : '') + JSON.stringify({ type: 'cbot_exit', code, signal, error, stderr: stderrTail }) + '\n');
     };
     child.on('error', (e) => finish(null, null, e.message));
     child.on('close', (code, signal) => finish(code, signal));
     res.on('close', () => { if (!done) killRun(id); });
+  },
+
+  // More input for a process started with keepOpen (a turn of a session), and the end of its input.
+  'POST /send': async (req, res) => {
+    const { id, data } = await readJson(req);
+    const child = runs.get(id);
+    if (!child || child.stdin.writableEnded) return send(res, 404, { error: 'no such run, or its input is closed' });
+    child.stdin.write(String(data ?? ''));
+    send(res, 200, { ok: true });
+  },
+
+  'POST /close': async (req, res) => {
+    const { id } = await readJson(req);
+    const child = runs.get(id);
+    if (child && !child.stdin.writableEnded) child.stdin.end();
+    send(res, 200, { ok: !!child });
   },
 
   'POST /kill': async (req, res) => {
@@ -152,12 +182,13 @@ const routes = {
     send(res, 200, { size: st.size, isFile: st.isFile() });
   },
 
-  // The skills a bot can load: its own folder and the shared one. One line
-  // each (name and description), for the index core puts into the prompt.
+  // The skills a bot can load: its own folder, the shared one and the built-in
+  // ones that ship with the image. One line each (name and description), for
+  // the index core puts into the prompt.
   'GET /skills': async (_req, res, url) => {
     const home = safePath(url.searchParams.get('home'));
     const out = [];
-    for (const [scope, dir] of [['own', `${home}/skills`], ['shared', `${BOT_HOME}/shared/skills`]]) {
+    for (const [scope, dir] of [['own', `${home}/skills`], ['shared', `${BOT_HOME}/shared/skills`], ['builtin', '/opt/cbot/skills']]) {
       let names = [];
       try { names = fs.readdirSync(dir); } catch { continue; }
       for (const name of names.sort().slice(0, 60)) {

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Files of a published page: copied into their own folder, or removed.
+#   cbot-publish copy <src> <dst>    a file, or a folder with an index.html; prints {"entry":"<file>"}
+#   cbot-publish remove <dst>
+set -e
+case "$1" in
+  copy)
+    src=$2; dst=$3
+    case "$dst" in /home/bot/bots/*/published/*) ;; *) echo "bad destination" >&2; exit 2;; esac
+    [ -e "$src" ] || { echo "no such file or folder: $src" >&2; exit 2; }
+    size=$(du -sLm -- "$src" | cut -f1)
+    [ "$size" -le 200 ] || { echo "larger than 200 MB" >&2; exit 2; }
+    rm -rf -- "$dst"; mkdir -p -- "$dst"
+    if [ -d "$src" ]; then
+      cp -rL -- "$src"/. "$dst"/
+      if [ -f "$dst/index.html" ]; then entry=index.html
+      else entry=$(cd "$dst" && ls -- *.html *.htm 2>/dev/null | head -1 || true); fi
+      [ -n "$entry" ] || { rm -rf -- "$dst"; echo "the folder has no index.html" >&2; exit 2; }
+    else
+      cp -L -- "$src" "$dst"/
+      entry=$(basename -- "$src")
+    fi
+    printf '{"entry":"%s"}\n' "$entry";;
+  remove)
+    case "$2" in /home/bot/bots/*/published/*) rm -rf -- "$2";; *) echo "bad path" >&2; exit 2;; esac;;
+  *) echo "usage: cbot-publish copy <src> <dst> | remove <dst>" >&2; exit 2;;
+esac

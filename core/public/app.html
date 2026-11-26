@@ -12,12 +12,41 @@
   .row small { color: var(--muted); white-space: nowrap; }
   .row span small { display: block; white-space: normal; }
   .row button { width: auto; padding: .4rem .8rem; font-size: .9rem; }
+  :root { --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948; --hot: #d9534f; }
+  @media (prefers-color-scheme: dark) { :root { --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767; --hot: #e66767; } }
+  .meter { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: .35rem; }
+  .meter i { display: block; height: 100%; background: var(--hot); }
+  .row.meterrow { display: block; }
+  .row.meterrow div:first-child { display: flex; justify-content: space-between; gap: .6rem; }
+  .row.meterrow small { color: var(--muted); }
+  .alert { color: var(--hot); font-size: .85rem; margin: .4rem 0 .2rem; }
+  #usage small.age, #usage small.lead { display: block; color: var(--muted); }
+  #usage small.age { margin-top: .8rem; }
+  #usage .sub { font-size: .75rem; color: var(--muted); margin: 1rem 0 .3rem; }
+  .pie { display: flex; gap: 1rem; align-items: center; }
+  .pie svg { flex: none; width: 104px; height: 104px; }
+  .pie svg text { fill: var(--fg); font-size: 15px; font-weight: 600; text-anchor: middle; }
+  .pie svg text.unit { fill: var(--muted); font-size: 10px; font-weight: 400; }
+  .legend { flex: 1; min-width: 0; }
+  .legend .row { padding: .3rem 0; align-items: flex-start; }
+  .legend .row:first-child { border-top: 0; }
+  .legend i { flex: none; width: 10px; height: 10px; border-radius: 3px; margin-top: .4rem; }
+  .legend .row span { font-size: .9rem; }
+  .legend .row small { font-size: .8rem; }
+  table.reserve { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .6rem; }
+  table.reserve th { font-weight: 400; color: var(--muted); text-align: right; padding: .2rem 0 .2rem .6rem; }
+  table.reserve th:first-child { text-align: left; padding-left: 0; }
+  table.reserve td { border-top: 1px solid var(--line); padding: .3rem 0 .3rem .6rem; text-align: right; white-space: nowrap; }
+  table.reserve td:first-child { text-align: left; padding-left: 0; white-space: normal; overflow-wrap: anywhere; }
+  table.reserve tr.sum td { font-weight: 600; }
+  #usage .hot, #usage .hot small { color: var(--hot); }
   [hidden] { display: none !important; }
 </style></head>
 <body><div class="wrap"><div class="card">
 <h1 id="name">…</h1>
 <p id="note" hidden>Open this from the bot's chat in Telegram.</p>
 <div id="main" hidden>
+  <h2 id="uh" hidden>Usage</h2><div id="usage"></div>
   <h2 id="bh" hidden>Bots</h2><div id="bots"></div>
   <button id="screen" type="button">🖥 Open screen</button>
   <h2 id="wh" hidden>Waiting for you</h2><div id="waiting"></div>
@@ -74,6 +103,122 @@
       st.textContent = t.status;
       return row(`#${t.id} ${t.title}`, st);
     }));
+    renderUsage(s.usage);
+  }
+
+  // ---------------------------------------------------------------- usage
+  const fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+  const fmtCost = (c) => c >= 10 ? `$${Math.round(c)}` : `$${c.toFixed(c >= 1 ? 1 : 2)}`;
+  const fmtWhen = (ms) => new Date(ms).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  const fmtAge = (ms) => { const m = Math.round((Date.now() - ms) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+  const modelName = (m) => m.replace(/^claude-/, '').replace(/-(\d)-(\d)$/, ' $1.$2').replace(/-(\d)$/, ' $1').replace(/^\w/, (c) => c.toUpperCase());
+  const fmtPct = (x) => x >= 10 ? `${Math.round(x)}%` : `${Math.round(x * 10) / 10}%`;
+  const el = (tag, cls, text) => Object.assign(document.createElement(tag), cls ? { className: cls } : {}, text === undefined ? {} : { textContent: text });
+  function meter(label, pct, note) {
+    const m = el('div', 'row meterrow');
+    const top = m.appendChild(el('div'));
+    top.appendChild(el('span', '', label));
+    top.appendChild(el('small', '', `${Math.round(pct)}%${note ? ` · ${note}` : ''}`));
+    m.appendChild(el('div', 'meter')).appendChild(el('i')).style.width = `${Math.min(100, pct)}%`;
+    return m;
+  }
+  // A ring of slices {color, value} around the total, 2px of card between slices.
+  function donut(slices, center, unit) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 104 104');
+    const r = 42, len = 2 * Math.PI * r, sum = slices.reduce((n, x) => n + x.value, 0);
+    const gap = slices.filter((x) => x.value > 0).length > 1 ? 2 : 0;
+    let at = 0;
+    for (const x of slices) {
+      const d = sum ? len * x.value / sum : 0;
+      if (d > 0) {
+        const c = svg.appendChild(document.createElementNS(NS, 'circle'));
+        Object.entries({ cx: 52, cy: 52, r, fill: 'none', 'stroke-width': 14, 'stroke-dasharray': `${Math.max(0.5, d - gap)} ${len}`, 'stroke-dashoffset': -at, transform: 'rotate(-90 52 52)' })
+          .forEach(([k, v]) => c.setAttribute(k, v));
+        c.style.stroke = x.color;
+      }
+      at += d;
+    }
+    const t1 = svg.appendChild(document.createElementNS(NS, 'text'));
+    Object.entries({ x: 52, y: 53 }).forEach(([k, v]) => t1.setAttribute(k, v));
+    t1.textContent = center;
+    const t2 = svg.appendChild(document.createElementNS(NS, 'text'));
+    Object.entries({ x: 52, y: 67, class: 'unit' }).forEach(([k, v]) => t2.setAttribute(k, v));
+    t2.textContent = unit;
+    return svg;
+  }
+  // items: {name, color, tokens, detail}; a ring of their tokens beside a legend that carries the numbers
+  function pie(items, total) {
+    const box = el('div', 'pie');
+    box.appendChild(donut(items.map((x) => ({ color: x.color, value: x.tokens })), fmtTokens(total), 'tokens'));
+    const legend = box.appendChild(el('div', 'legend'));
+    for (const x of items) {
+      const r = legend.appendChild(el('div', 'row'));
+      if (x.hot) r.classList.add('hot');
+      r.appendChild(el('i')).style.background = x.color;
+      const name = r.appendChild(el('span', '', x.hot ? `🔴 ${x.name}` : x.name));
+      name.appendChild(el('small', '', x.detail));
+      r.appendChild(el('small', '', `${fmtTokens(x.tokens)} · ${total ? Math.round(100 * x.tokens / total) : 0}%`));
+    }
+    return box;
+  }
+  // Colors follow the thing, not its rank: a model by its family, a bot by its place among the bots.
+  const FAMILY = [[/opus/, 1], [/sonnet/, 2], [/haiku/, 3], [/fable|mythos/, 7]];
+  const modelColor = (m, i) => `var(--s${FAMILY.find(([re]) => re.test(m))?.[1] ?? [4, 5, 6, 8][i % 4]})`;
+  // what the bots burn of the weekly limit a day and a week, at this week's pace: what to keep free for them
+  function reserve(lines) {
+    const t = el('table', 'reserve');
+    const head = t.appendChild(el('tr'));
+    for (const h of ['Keep free for', 'a day', 'a week']) head.appendChild(el('th', '', h));
+    for (const x of lines) {
+      const r = t.appendChild(el('tr', x.sum ? 'sum' : x.hot ? 'hot' : ''));
+      r.appendChild(el('td', '', x.hot ? `🔴 ${x.name}` : x.name));
+      r.appendChild(el('td', '', `≈${fmtPct(x.perDay)}`));
+      r.appendChild(el('td', '', `≈${fmtPct(Math.min(100, x.perDay * 7))}`));
+    }
+    return t;
+  }
+  function renderUsage(u) {
+    const out = [];
+    // the limits only when the bots alone would run out of one before it resets
+    for (const a of (u?.alerts ?? []).filter((x) => x.risk === 'over')) {
+      const week = a.kind === 'week';
+      out.push(meter(week ? 'Weekly limit' : '5-hour window', a.pct, `resets ${fmtWhen(a.resetsAt)}`));
+      out.push(el('div', 'alert', week
+        ? `At this week's pace, ≈${fmtPct(a.pace * 24)} of the weekly limit a day, the bots alone need ≈${fmtPct(a.need)} before it resets, and only ${fmtPct(a.left)} is left. They will be stopped before the reset unless they do less.`
+        : `At this window's pace, ≈${fmtPct(a.pace)} of it an hour, the bots alone need ≈${fmtPct(a.need)} before it resets, and only ${fmtPct(a.left)} is left. They will be stopped before the reset unless they do less.`));
+    }
+    if (u && (u.total.tokens || u.quota)) {
+      const share = (x) => x.share === null ? '' : ` · ≈${x.share}% of limit`;
+      // the bots' part of everything the account burned this week, the owner's own use being the rest
+      const ofAccount = u.quota && u.total.share !== null && u.quota.week.pct > 0 ? ` · ≈${Math.min(100, Math.round(100 * u.total.share / u.quota.week.pct))}% of what the account used` : '';
+      out.push(el('small', 'lead', `${u.bots.length ? 'All bots' : 'This bot'} this week: ≈${fmtCost(u.total.cost)} at API prices${share(u.total)}${ofAccount} · today ${fmtTokens(u.today.tokens)} tokens`));
+      if (u.bots.length) {
+        out.push(el('div', 'sub', 'By bot'));
+        const color = new Map([...u.bots].sort((a, b) => a.id - b.id).map((b, i) => [b.id, i < 8 ? `var(--s${i + 1})` : 'var(--muted)']));
+        out.push(pie(u.bots.map((b) => ({ name: b.name, color: color.get(b.id), tokens: b.tokens, hot: b.hot, detail: `≈${fmtCost(b.cost)}${share(b)}` })), u.total.tokens));
+      }
+      if (u.total.perDay !== null) {
+        out.push(reserve([
+          ...u.bots.map((b) => ({ name: b.name, perDay: b.perDay, hot: b.hot })),
+          { name: u.bots.length ? 'All bots' : 'This bot', perDay: u.total.perDay, sum: true },
+        ]));
+      }
+      if (u.bots.some((b) => b.hot)) out.push(el('small', 'lead hot', `🔴 is a bot on pace for more than ${u.botWeekCap}% of the weekly limit a week by itself.`));
+      if (u.models.length) {
+        out.push(el('div', 'sub', 'By model'));
+        out.push(pie(u.models.map((m, i) => ({
+          name: modelName(m.model), color: modelColor(m.model, i), tokens: m.tokens,
+          detail: `in ${fmtTokens(m.input + m.cacheWrite)} · cached ${fmtTokens(m.cacheRead)} · out ${fmtTokens(m.output)} · ≈${fmtCost(m.cost)}`,
+        })), u.total.tokens));
+      }
+      out.push(el('small', 'age', u.quota
+        ? `"≈%" figures are estimates in points of the weekly limit, from Claude's report ${fmtAge(u.quota.at)}; a day and a week are this week's average so far${u.rate === null ? '; they show once the week has enough data' : ''}. The limit is the whole account's, your own Claude use included.`
+        : 'The account limits are not available yet; tokens are counted from the bots\' own runs.'));
+    }
+    $('uh').hidden = !out.length;
+    $('usage').replaceChildren(...out);
   }
   $('screen').onclick = async () => {
     const r = await fetch(`${base}/screen${auth}`, { method: 'POST' }).catch(() => null);

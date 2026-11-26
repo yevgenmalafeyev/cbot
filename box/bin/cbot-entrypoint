@@ -20,6 +20,8 @@ chown -R bot:bot /home/bot/.cbot /home/bot/bots /home/bot/shared /home/bot/inbox
 # Bots append their install commands to this script so a rebuild replays them.
 if [ -x /home/bot/.cbot/setup.sh ]; then
     echo "[entrypoint] replaying /home/bot/.cbot/setup.sh"
+    # the image ships without package lists; without this every apt-get install in the script fails
+    timeout 300 apt-get update -qq || echo "[entrypoint] apt-get update failed (continuing)"
     timeout 900 /home/bot/.cbot/setup.sh || echo "[entrypoint] setup.sh failed (continuing)"
 fi
 

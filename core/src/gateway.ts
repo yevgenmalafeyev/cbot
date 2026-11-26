@@ -4,6 +4,7 @@
 //   /h/<token>   watch and control a bot's screen (noVNC)
 //   /s/<token>   enter a secret
 //   /d/<token>   download a large file
+//   /p/<token>/  a page a bot published (30 days, or until it takes it down)
 //   /health      for monitoring
 //
 // A screen link is bound to the first browser that opens it. That binding is
@@ -19,10 +20,11 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { config } from './config.js';
 import { box } from './box.js';
-import { bots, links, requests, secrets, tasks, now, LinkRow } from './db.js';
+import { bots, links, requests, secrets, tasks, now, LinkRow, pages } from './db.js';
 import { resolveRequest, screenDone, secretSubmitted, HELP_DONE, HELP_DECLINED } from './agent.js';
 import { gmailAuthUrl, gmailCallback, gmailConfigured, imapPasswordSubmitted } from './mail.js';
 import { botTokenSubmitted, siblings } from './fleet.js';
+import { freshen, summary } from './usage.js';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const NOVNC_DIR = process.env.NOVNC_DIR || '/opt/novnc';
@@ -89,6 +91,32 @@ function tgOwner(initData: string | null, botId: number): boolean {
 const allowed = (req: http.IncomingMessage, url: URL, link: LinkRow) => owns(req, link) || tgOwner(url.searchParams.get('tg'), link.bot_id);
 
 const MIME: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
+// What a published page may be made of; anything else is served as a download.
+const PAGE_MIME: Record<string, string> = {
+  ...MIME, '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.mjs': 'text/javascript', '.json': 'application/json',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.csv': 'text/csv; charset=utf-8', '.xml': 'application/xml',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon', '.pdf': 'application/pdf',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.mp3': 'audio/mpeg', '.mp4': 'video/mp4', '.webm': 'video/webm', '.wasm': 'application/wasm',
+};
+// A published page is anyone's to read who has the link, and it was written by a bot: it runs in a
+// sandboxed origin, so its scripts cannot reach the Mini App or the links above on this host.
+/** The page with a footer saying when it expires and how long that is from now (counted down in the browser). */
+function withExpiry(html: string, expiresAt: number): string {
+  const when = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: config.timezone }).format(new Date(expiresAt));
+  const footer = `<div id="cbot-expiry" style="position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:6px 12px;font:12px/1.4 system-ui,sans-serif;color:#555;background:#f3f4f6;border-top:1px solid #ddd;text-align:center">This page expires on ${esc(when)} (${esc(config.timezone)}) · <span data-cbot-until="${expiresAt}">…</span></div>` +
+    `<script>(function(){var e=document.querySelector('[data-cbot-until]'),t=+e.getAttribute('data-cbot-until');function f(){var s=Math.max(0,Math.floor((t-Date.now())/1000)),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);e.textContent=s?('in '+(d?d+'d ':'')+h+'h '+m+'m '+(s%60)+'s'):'expired'}f();setInterval(f,1000)})()</script>`;
+  const i = html.search(/<\/body\s*>/i);
+  return i >= 0 ? html.slice(0, i) + footer + html.slice(i) : html + footer;
+}
+
+const PAGE_HEADERS = {
+  'cache-control': 'public, max-age=60',
+  'referrer-policy': 'no-referrer',
+  'x-robots-tag': 'noindex, nofollow',
+  'x-content-type-options': 'nosniff',
+  'content-security-policy': 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads',
+  'access-control-allow-origin': '*',
+};
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x');
@@ -105,6 +133,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if ((url.pathname === '/' || url.pathname === '/privacy') && req.method === 'GET') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY' });
     res.end(page('privacy.html'));
+    return;
+  }
+
+  // A bot's picture (fleet.ts setPhoto), for chat services that load an avatar from a URL.
+  if (section === 'avatar' && req.method === 'GET' && /^[a-z][a-z0-9-]{1,23}\.jpg$/.test(token ?? '')) {
+    const bot = bots.all().find((b) => b.slug === token!.slice(0, -4));
+    const stream = bot && await box.getFile(`${bots.home(bot)}/icon.jpg`).catch(() => null);
+    if (!stream) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' });
+    stream.pipe(res);
     return;
   }
 
@@ -137,8 +175,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           url: !t ? undefined : r.kind === 'help' ? `/h/${t}?app` : r.kind === 'secret' ? `/s/${t}` : undefined,
         };
       });
-      // the main bot is also the way to the others
-      return json({ name: bot.name, bots: bot.token_enc ? [] : siblings(bot.id), waiting, tasks: tasks.recent(bot.id, 8).map((t) => ({ id: t.id, title: t.title, status: t.status })) });
+      await freshen();   // the limits, if the last look is older than a few minutes
+      // the main bot is also the way to the others, and the one that sees every bot's usage
+      return json({ name: bot.name, bots: bot.token_enc ? [] : siblings(bot.id), waiting, tasks: tasks.recent(bot.id, 8).map((t) => ({ id: t.id, title: t.title, status: t.status })), usage: summary(bot.id, !bot.token_enc) });
     }
     if (req.method === 'POST' && action === 'screen') return json({ url: `/h/${links.create('help', bot.id, null)}?app` });
     res.writeHead(404, HEADERS).end();
@@ -197,7 +236,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (section === 's' && token && !action) {
     const link = links.get(token, 'secret');
     if (!link) return gone(res);
-    const data = JSON.parse(link.data) as { name: string; description: string };
+    const data = JSON.parse(link.data) as { name: string; description: string; host?: string | null };
     if (req.method === 'GET') {
       return html(res, 200, page('secret.html').replace('{{name}}', esc(data.name)).replace('{{description}}', esc(data.description)));
     }
@@ -216,7 +255,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         try { return message(res, 200, 'Connected', `${await imapPasswordSubmitted(link, value)} is connected. You can close this page.`, true); }
         catch (e: any) { return message(res, 400, 'Login failed', `${e.message} Go back and try again.`); }
       }
-      secrets.set(data.name, value, data.description);
+      secrets.set(data.name, value, data.description, data.host ?? null);
       links.use(token);
       secretSubmitted(link.request_id, link.bot_id, data.name);
       return message(res, 200, 'Saved', `${data.name} is stored encrypted. You can close this page.`, true);
@@ -238,6 +277,37 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!code) return message(res, 400, 'Not connected', `Google did not grant access (${url.searchParams.get('error') ?? 'no code'}). Ask the bot for a new link to try again.`);
     try { return message(res, 200, 'Connected', `${await gmailCallback(link, code)} is now connected to the bot. You can close this page.`); }
     catch (e: any) { return message(res, 400, 'Not connected', e.message); }
+  }
+
+  // ---------------------------------------------------------- published page
+  if (section === 'p' && token && (req.method === 'GET' || req.method === 'HEAD')) {
+    const pg = pages.get(token);
+    if (!pg) return gone(res);
+    const bot = bots.get(pg.bot_id);
+    if (!bot) return gone(res);
+    const rest = url.pathname.slice(section.length + token.length + 2);   // what follows "/p/<token>"
+    if (rest === '') { res.writeHead(302, { location: `/p/${token}/` }).end(); return; }
+    let rel: string;
+    try { rel = path.posix.normalize(decodeURIComponent(rest)); } catch { rel = '/..'; }
+    if (!rel.startsWith('/') || rel.startsWith('/..') || rel.includes('\0')) { res.writeHead(404, PAGE_HEADERS).end(); return; }
+    if (rel.endsWith('/')) rel += rel === '/' ? pg.entry : 'index.html';
+    const file = `${bots.home(bot)}/published/${token}${rel}`;
+    const st = await box.stat(file).catch(() => null);
+    if (!st?.isFile) { res.writeHead(404, PAGE_HEADERS).end(); return; }
+    const type = PAGE_MIME[path.posix.extname(rel).toLowerCase()] ?? 'application/octet-stream';
+    if (type.startsWith('text/html')) {
+      // every page says when it expires, with a countdown
+      const chunks: Buffer[] = [];
+      for await (const c of await box.getFile(file)) chunks.push(c as Buffer);
+      const body = Buffer.from(withExpiry(chunks.length ? Buffer.concat(chunks).toString('utf8') : '', pg.expires_at));
+      res.writeHead(200, { ...PAGE_HEADERS, 'content-type': type, 'content-length': String(body.length) });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+    res.writeHead(200, { ...PAGE_HEADERS, 'content-type': type, 'content-length': String(st.size) });
+    if (req.method === 'HEAD') { res.end(); return; }
+    (await box.getFile(file)).pipe(res);
+    return;
   }
 
   // ----------------------------------------------------------- download link

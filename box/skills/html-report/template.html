@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!--
+  cbot report template (built-in skill html-report). Copy this file, then:
+  - set lang, <title> (the page's name, 2 to 4 words) and the header;
+  - replace every piece of example content; delete the sections you do not need;
+  - keep the :root tokens, the CSS and the structure; add sections in the same style.
+-->
+<title>Acme Lead Match</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column (72ch), summary first, detail below; on a shared screen the summary alone fills the first view. */
+:root {
+  --bg: #f6f7f9;        /* page ground, cool grey */
+  --surface: #ffffff;   /* the one card: the summary */
+  --fg: #171a1f;
+  --muted: #5d6673;
+  --line: #d8dde4;
+  --accent: #0f6e73;    /* teal: links, the score, the one highlighted thing */
+  --accent-soft: #d9efef;
+  --ok: #1f7a3a;   --ok-soft: #dcf3e2;
+  --warn: #9a5b00; --warn-soft: #fbe9c7;
+  --bad: #b3261e;  --bad-soft: #f9dcda;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --surface: #1a1e24; --fg: #e8ebef; --muted: #98a2b3; --line: #2c333d;
+    --accent: #5fc3c6; --accent-soft: #163a3c;
+    --ok: #6cc98a; --ok-soft: #173a24; --warn: #e6b45a; --warn-soft: #3d2d0f; --bad: #f28b84; --bad-soft: #43201e;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 17px/1.55 var(--sans);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 1.5rem 4rem;  /* the bottom clears the expiry bar the server adds */
+}
+.page { max-width: 72ch; margin: 0 auto; display: grid; gap: 2rem; }
+a { color: var(--accent); text-underline-offset: .15em; }
+h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.2; letter-spacing: -0.01em; }
+h1 { font-size: clamp(1.7rem, 4.5vw, 2.4rem); font-weight: 600; }
+h2 { font-size: 1.25rem; font-weight: 600; }
+h3 { font-size: 1rem; font-weight: 600; }
+p, li { max-width: 65ch; }
+p { margin: 0; }
+section { display: grid; gap: .9rem; }
+.eyebrow { font-size: .8rem; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 1.1rem; color: var(--muted); }
+header.top { display: grid; gap: .5rem; }
+.num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+
+/* The summary: the only card on the page */
+.summary { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem; gap: 1.1rem; }
+.verdict { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
+.pill { display: inline-flex; align-items: center; gap: .4rem; padding: .25rem .7rem; border-radius: 999px; font-weight: 600; font-size: .95rem; white-space: nowrap; }
+.pill::before { content: ""; width: .55rem; height: .55rem; border-radius: 50%; background: currentColor; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.neutral { background: var(--accent-soft); color: var(--accent); }
+.score { display: grid; gap: .3rem; }
+.score .bar { height: .5rem; border-radius: 999px; background: var(--line); overflow: hidden; }
+.score .bar i { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.score small { color: var(--muted); font-size: .85rem; }
+.figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; }
+.figure { display: grid; gap: .15rem; padding: .75rem .9rem; border-left: 3px solid var(--line); }
+.figure b { font-size: 1.5rem; font-weight: 600; line-height: 1.1; }
+.figure span { font-size: .85rem; color: var(--muted); }
+.todo { margin: 0; padding-left: 1.2rem; display: grid; gap: .35rem; }
+
+/* Detail */
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+table:has(th:nth-child(4)) { min-width: 36rem; }  /* four columns or more: scroll inside .scroll on a phone instead of squeezing */
+th, td { text-align: left; vertical-align: top; padding: .55rem .7rem; border-bottom: 1px solid var(--line); }
+th { font-size: .8rem; font-weight: 500; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+td.num, th.num { text-align: right; }
+.status { font-weight: 600; white-space: nowrap; }
+.status.ok { color: var(--ok); } .status.warn { color: var(--warn); } .status.bad { color: var(--bad); }
+dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: .45rem 1.25rem; }
+dt { color: var(--muted); } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+blockquote { margin: 0; padding: .2rem 0 .2rem 1rem; border-left: 3px solid var(--accent); color: var(--muted); font-style: italic; }
+ul, ol { margin: 0; padding-left: 1.2rem; display: grid; gap: .35rem; }
+code { font: .9em var(--mono); }
+figure { margin: 0; display: grid; gap: .5rem; }
+figure svg { width: 100%; height: auto; max-width: 100%; display: block; }
+figcaption { font-size: .85rem; color: var(--muted); }
+img { max-width: 100%; height: auto; }
+footer.end { border-top: 1px solid var(--line); padding-top: 1rem; font-size: .9rem; color: var(--muted); display: grid; gap: .3rem; }
+@media (max-width: 480px) { dl { grid-template-columns: 1fr; gap: .1rem .5rem; } dt { margin-top: .5rem; } }
+@media (prefers-reduced-motion: no-preference) { .score .bar i { transition: width .4s ease-out; } }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="top">
+  <div class="eyebrow">Atlas · Lead match · 1 November 2026</div>
+  <h1>Acme Logistics, data platform tender</h1>
+  <p class="lede">A tender from TenderBoard against our offering. Three of five requirements are met; two need an answer before we bid.</p>
+</header>
+
+<section class="summary" aria-labelledby="summary-h">
+  <h2 id="summary-h" class="eyebrow">Summary</h2>
+  <div class="verdict">
+    <span class="pill warn">Partial match</span>
+    <span>Deadline <span class="num">14 Nov 2026</span></span>
+  </div>
+  <div class="score">
+    <div class="bar" role="img" aria-label="Match score 64 of 100"><i style="width:64%"></i></div>
+    <small><span class="num">64</span> / 100 · weighted by the requirement weights below</small>
+  </div>
+  <div class="figures">
+    <div class="figure"><b class="num">3 / 5</b><span>requirements met</span></div>
+    <div class="figure"><b class="num">€180k</b><span>budget stated</span></div>
+    <div class="figure"><b class="num">6 mo</b><span>delivery wanted</span></div>
+  </div>
+  <div>
+    <h3>What to do</h3>
+    <ol class="todo">
+      <li>Confirm with Dana whether we can staff a Snowflake engineer by December.</li>
+      <li>Ask the client whether on-site days in Rotterdam are a must or a preference.</li>
+      <li>Decide by 7 November; the brief needs a week for the proposal.</li>
+    </ol>
+  </div>
+</section>
+
+<section aria-labelledby="req-h">
+  <h2 id="req-h">Requirements against our offering</h2>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Requirement</th><th>What we have</th><th class="num">Weight</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>Data platform on Snowflake</td><td>Two engineers, both booked until December</td><td class="num">30</td><td class="status warn">Open</td></tr>
+        <tr><td>dbt and Airflow pipelines</td><td>Done on four projects since 2024</td><td class="num">25</td><td class="status ok">Met</td></tr>
+        <tr><td>EU-only data residency</td><td>Two EU data-centre set-ups in use</td><td class="num">20</td><td class="status ok">Met</td></tr>
+        <tr><td>Two on-site days a week in Rotterdam</td><td>Remote team; travel possible, not weekly</td><td class="num">15</td><td class="status bad">Not met</td></tr>
+        <tr><td>English and Dutch documentation</td><td>English yes; Dutch through a partner</td><td class="num">10</td><td class="status ok">Met</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section aria-labelledby="facts-h">
+  <h2 id="facts-h">The tender</h2>
+  <dl>
+    <dt>Client</dt><dd>Acme Logistics B.V., Rotterdam</dd>
+    <dt>Published</dt><dd>31 October 2026 on TenderBoard</dd>
+    <dt>Contact</dt><dd>procurement@acme-logistics.example</dd>
+    <dt>Source</dt><dd><a href="https://example.com/tenders/4821" target="_blank" rel="noopener">tenderboard.example/tenders/4821</a></dd>
+  </dl>
+  <blockquote>“The supplier operates the platform for at least 24 months after go-live and trains our team of six analysts.”</blockquote>
+</section>
+
+<footer class="end">
+  <div>Prepared by Atlas for the owner · data as of 1 Nov 2026, 09:40 (UTC)</div>
+  <div>Sources: the tender page, the team's capacity sheet (October), Atlas's notes on earlier bids.</div>
+</footer>
+
+</div>
+</body>
+</html>

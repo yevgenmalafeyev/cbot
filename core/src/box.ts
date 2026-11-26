@@ -24,8 +24,8 @@ export const box = {
   ensureDisplay: (n: number, home: string) => call('POST', '/display/ensure', { n, home }),
   touchDisplay: (n: number) => call('POST', '/display/touch', { n }).catch(() => {}),
   stat: (path: string): Promise<{ size: number; isFile: boolean }> => call('GET', `/stat?path=${encodeURIComponent(path)}`),
-  /** The bot's own and the shared skills, one line each. */
-  skills: (home: string): Promise<{ skills: { name: string; scope: 'own' | 'shared'; path: string; description: string }[] }> =>
+  /** The bot's own, the shared and the built-in skills, one line each. */
+  skills: (home: string): Promise<{ skills: { name: string; scope: 'own' | 'shared' | 'builtin'; path: string; description: string }[] }> =>
     call('GET', `/skills?home=${encodeURIComponent(home)}`),
 
   async putFile(path: string, data: Buffer): Promise<void> {
@@ -39,10 +39,15 @@ export const box = {
     return Readable.fromWeb(res.body as any);
   },
 
+  /** More stdin for a process started with keepOpen (a turn of a live session); close ends its stdin. */
+  send: (id: string, data: string) => call('POST', '/send', { id, data }),
+  close: (id: string) => call('POST', '/close', { id }).catch(() => {}),
+
   // Run a command in the box and hand each stdout line (Claude's stream-json)
-  // to onLine. Resolves when the process is gone.
+  // to onLine. Resolves when the process is gone. keepOpen: stdin stays open
+  // for later turns (box.send), so the process outlives its first input.
   async run(
-    spec: { id: string; cmd?: string; args: string[]; cwd: string; env: Record<string, string>; stdin: string },
+    spec: { id: string; cmd?: string; args: string[]; cwd: string; env: Record<string, string>; stdin: string; keepOpen?: boolean },
     onLine: (obj: any) => void,
   ): Promise<RunExit> {
     const res = await fetch(config.boxdUrl + '/run', {
@@ -57,7 +62,7 @@ export const box = {
       if (!line.trim()) return;
       let obj: any;
       try { obj = JSON.parse(line); } catch { return; }
-      if (obj.type === 'cbot_exit') exit = obj; else onLine(obj);
+      if (obj.type === 'cbot_exit') exit = obj; else if (obj.type !== 'cbot_ping') onLine(obj);
     };
     const decoder = new TextDecoder();
     try {

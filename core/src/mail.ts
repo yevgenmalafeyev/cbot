@@ -12,13 +12,14 @@ import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { ImapFlow } from 'imapflow';
 import { simpleParser, ParsedMail } from 'mailparser';
+import { htmlToText } from 'html-to-text';
 import { config } from './config.js';
 import { box } from './box.js';
 import { db, encrypt, decrypt, events, links, now, BotRow, LinkRow, TaskRow } from './db.js';
-import { createApproval, createTask, enqueueFront, APPROVAL_SENT } from './agent.js';
+import { createApproval, createTask, enqueueFront } from './agent.js';
 import { RunContext } from './claude.js';
 import { fence, oneLine } from './untrusted.js';
-import * as tg from './telegram.js';
+import * as tg from './channel.js';
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS mail_accounts (
@@ -156,12 +157,39 @@ const mailPort = (p: unknown, fallback: number): number | undefined => {
   const n = p === undefined || p === null ? fallback : Number(p);
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : undefined;
 };
-async function withImap<T>(a: AccountRow, fn: (c: ImapFlow) => Promise<T>): Promise<T> {
+/** Runs fn with the folder opened (INBOX unless told otherwise); message ids are UIDs within that folder. */
+async function withImap<T>(a: AccountRow, fn: (c: ImapFlow) => Promise<T>, folder = 'INBOX'): Promise<T> {
   const c = creds<ImapCreds>(a);
   const client = new ImapFlow(imapOptions(c));
   await client.connect();
-  const lock = await client.getMailboxLock('INBOX');
+  const lock = await client.getMailboxLock(folder || 'INBOX');
   try { return await fn(client); } finally { lock.release(); await client.logout().catch(() => {}); }
+}
+const folderOf = (f: unknown): string => { const s = String(f ?? '').trim(); if (s.length > 200 || /[\r\n\0]/.test(s)) throw new Error('Bad folder name.'); return s || 'INBOX'; };
+
+/** The folders of an IMAP account, with unread counts. */
+async function imapFolders(a: AccountRow): Promise<{ name: string; unread: number; specialUse?: string }[]> {
+  return withImap(a, async (c) => {
+    const out: { name: string; unread: number; specialUse?: string }[] = [];
+    for (const m of await c.list()) {
+      const st = await c.status(m.path, { unseen: true }).catch(() => null);
+      out.push({ name: m.path, unread: (st && typeof st === 'object' && st.unseen) || 0, specialUse: m.specialUse });
+    }
+    return out;
+  });
+}
+
+/** An IMAP folder by name (case-insensitive, "/" for nesting), created when missing. Returns its path. */
+async function ensureImapFolder(c: ImapFlow, name: string, specialUse?: string): Promise<string> {
+  const list = await c.list();
+  if (specialUse) { const su = list.find((m) => m.specialUse === specialUse); if (su) return su.path; }
+  const delim = list.find((m) => m.delimiter)?.delimiter || '/';
+  const want = name.split('/').filter(Boolean).join(delim);
+  const found = list.find((m) => m.path.toLowerCase() === want.toLowerCase() || m.name.toLowerCase() === want.toLowerCase());
+  if (found) return found.path;
+  await c.mailboxCreate(want);
+  await c.mailboxSubscribe(want).catch(() => {});
+  return want;
 }
 
 /** The useful subset of Gmail's search syntax, for IMAP servers. */
@@ -184,7 +212,7 @@ function imapCriteria(query: string): Record<string, unknown> {
   return Object.keys(crit).length ? crit : { all: true };
 }
 
-async function imapSearch(a: AccountRow, query: string, max: number): Promise<Summary[]> {
+async function imapSearch(a: AccountRow, query: string, max: number, folder = 'INBOX'): Promise<Summary[]> {
   return withImap(a, async (c) => {
     const uids = ((await c.search(imapCriteria(query), { uid: true })) || []).slice(-max);
     const out: Summary[] = [];
@@ -197,19 +225,19 @@ async function imapSearch(a: AccountRow, query: string, max: number): Promise<Su
       });
     }
     return out.reverse();
-  });
+  }, folder);
 }
 
 // ================================================================== operations
-const search = (a: AccountRow, q: string, max: number) => (a.kind === 'gmail' ? gmailSearch(a, q, max) : imapSearch(a, q, max));
+const search = (a: AccountRow, q: string, max: number, folder = 'INBOX') => (a.kind === 'gmail' ? gmailSearch(a, q, max) : imapSearch(a, q, max, folder));
 
-async function rawMessage(a: AccountRow, id: string): Promise<{ raw: Buffer; threadId?: string }> {
+async function rawMessage(a: AccountRow, id: string, folder = 'INBOX'): Promise<{ raw: Buffer; threadId?: string }> {
   if (a.kind === 'gmail') return gmailRaw(a, id);
   return withImap(a, async (c) => {
     const m = await c.fetchOne(id, { source: true }, { uid: true });
     if (!m || !m.source) throw new Error(`No message with id ${id}.`);
     return { raw: m.source };
-  });
+  }, folder);
 }
 
 const addr = (x: ParsedMail['from'] | ParsedMail['to']) => (Array.isArray(x) ? x.map((y) => y.text).join(', ') : x?.text ?? '');
@@ -217,17 +245,26 @@ const addr = (x: ParsedMail['from'] | ParsedMail['to']) => (Array.isArray(x) ? x
 const BODY_CUT = 30_000;
 
 /**
+ * The text of an HTML-only message. mailparser turns HTML into text only when
+ * the HTML is the whole message, so an HTML part inside multipart/mixed or
+ * multipart/alternative with no plain part (an iPhone forward, many
+ * newsletters) would otherwise read as empty.
+ */
+const htmlBody = (html: string | false | undefined): string =>
+  html ? htmlToText(html, { wordwrap: false, limits: { maxInputLength: 2_000_000 }, selectors: [{ selector: 'img', format: 'skip' }] }).trim() : '';
+
+/**
  * One message for the agent. Everything the sender wrote (headers, body,
  * attachment names) goes inside one fence; our own notes stay outside it.
  * A very long body is cut and kept in full as a file.
  */
-async function read(bot: BotRow, a: AccountRow, id: string, saveAttachments: boolean): Promise<string> {
-  const mail = await simpleParser((await rawMessage(a, id)).raw);
+async function read(bot: BotRow, a: AccountRow, id: string, saveAttachments: boolean, folder = 'INBOX'): Promise<string> {
+  const mail = await simpleParser((await rawMessage(a, id, folder)).raw);
   const lines = [
     `From: ${addr(mail.from)}`, `To: ${addr(mail.to)}`, ...(mail.cc ? [`Cc: ${addr(mail.cc)}`] : []),
     `Date: ${mail.date?.toISOString() ?? ''}`, `Subject: ${mail.subject ?? ''}`, '',
   ];
-  const body = (mail.text ?? '').trim() || '(no text body)';
+  const body = (mail.text ?? '').trim() || htmlBody(mail.html) || '(no text body)';
   const notes: string[] = [];
   if (body.length > BODY_CUT) {
     const p = `/home/bot/inbox/${bot.slug}/mail/${id}/body.txt`;
@@ -270,21 +307,40 @@ async function label(a: AccountRow, ids: string[], action: string, name: string)
   return `Done: ${action} "${found.name}" on ${ids.length} message(s).${created ? ' The label did not exist and was created.' : ''}`;
 }
 
-async function modify(a: AccountRow, ids: string[], action: string, labelName = ''): Promise<string> {
+async function modify(a: AccountRow, ids: string[], action: string, labelName = '', folder = 'INBOX'): Promise<string> {
   if (action === 'add_label' || action === 'remove_label') return label(a, ids, action, labelName.trim());
   if (a.kind === 'gmail') {
+    if (action === 'move') {
+      // filed under the label and out of the inbox
+      const r = await label(a, ids, 'add_label', labelName.trim());
+      await gmail(a, '/messages/batchModify', { method: 'POST', body: { ids, removeLabelIds: ['INBOX'] } });
+      return r.replace('add_label', 'moved under');
+    }
     const change: Record<string, { add?: string[]; remove?: string[] }> = {
       mark_read: { remove: ['UNREAD'] }, mark_unread: { add: ['UNREAD'] }, archive: { remove: ['INBOX'] },
-      unarchive: { add: ['INBOX'] }, star: { add: ['STARRED'] }, unstar: { remove: ['STARRED'] },
+      unarchive: { add: ['INBOX'] }, star: { add: ['STARRED'] }, unstar: { remove: ['STARRED'] }, spam: { add: ['SPAM'], remove: ['INBOX'] },
     };
     if (!change[action]) throw new Error(`Unknown action ${action}.`);
     await gmail(a, '/messages/batchModify', { method: 'POST', body: { ids, addLabelIds: change[action].add ?? [], removeLabelIds: change[action].remove ?? [] } });
-  } else {
-    const flag = { mark_read: ['\\Seen', true], mark_unread: ['\\Seen', false], star: ['\\Flagged', true], unstar: ['\\Flagged', false] }[action] as [string, boolean] | undefined;
-    if (!flag) throw new Error(`"${action}" is not available on IMAP accounts.`);
-    await withImap(a, (c) => (flag[1] ? c.messageFlagsAdd(ids.join(','), [flag[0]], { uid: true }) : c.messageFlagsRemove(ids.join(','), [flag[0]], { uid: true })));
+    return `Done: ${action} on ${ids.length} message(s).`;
   }
-  return `Done: ${action} on ${ids.length} message(s).`;
+  // IMAP: flags stay in place; filing is a move between folders (ids are UIDs in `folder`)
+  const flag = { mark_read: ['\\Seen', true], mark_unread: ['\\Seen', false], star: ['\\Flagged', true], unstar: ['\\Flagged', false] }[action] as [string, boolean] | undefined;
+  if (flag) {
+    await withImap(a, (c) => (flag[1] ? c.messageFlagsAdd(ids.join(','), [flag[0]], { uid: true }) : c.messageFlagsRemove(ids.join(','), [flag[0]], { uid: true })), folder);
+    return `Done: ${action} on ${ids.length} message(s).`;
+  }
+  const target = action === 'move' ? { name: labelName.trim() } : action === 'spam' ? { name: 'Junk', specialUse: '\\Junk' }
+    : action === 'archive' ? { name: 'Archive', specialUse: '\\Archive' } : action === 'unarchive' ? { name: 'INBOX' } : null;
+  if (!target) throw new Error(`Unknown action ${action}.`);
+  if (!target.name) throw new Error('Give the folder name in "label".');
+  const dest = await withImap(a, async (c) => {
+    const d = await ensureImapFolder(c, target.name, target.specialUse);
+    if (d.toLowerCase() === folder.toLowerCase()) throw new Error(`The messages are already in ${d}.`);
+    await c.messageMove(ids.join(','), d, { uid: true });
+    return d;
+  }, folder);
+  return `Done: ${ids.length} message(s) moved from ${folder} to ${dest}. Their ids are new there: search in that folder to find them again.`;
 }
 
 /** Message ids as the tools may pass them: single messages only, never an IMAP range like "1:*". */
@@ -300,7 +356,7 @@ const addresses = (v: unknown, name: string): string | undefined => {
   return v;
 };
 
-async function trash(a: AccountRow, ids: string[]): Promise<string> {
+async function trash(a: AccountRow, ids: string[], folder = 'INBOX'): Promise<string> {
   if (a.kind === 'gmail') {
     for (const id of ids) await gmail(a, `/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' });
   } else {
@@ -308,7 +364,7 @@ async function trash(a: AccountRow, ids: string[]): Promise<string> {
       const trashBox = (await c.list()).find((m) => m.specialUse === '\\Trash');
       if (!trashBox) throw new Error('This server has no Trash folder.');
       await c.messageMove(ids.join(','), trashBox.path, { uid: true });
-    });
+    }, folder);
   }
   return `Moved ${ids.length} message(s) to Trash.`;
 }
@@ -353,7 +409,7 @@ async function send(a: AccountRow, m: OutMail): Promise<string> {
 export async function execApproved(botId: number, exec: any): Promise<string> {
   const a = account(botId, exec.account);
   if (exec.kind === 'mail_send') return send(a, exec.mail);
-  if (exec.kind === 'mail_trash') return trash(a, exec.ids);
+  if (exec.kind === 'mail_trash') return trash(a, exec.ids, exec.folder || 'INBOX');
   if (exec.kind === 'mail_watch') {
     const w = exec.w;
     const r = db.prepare(`INSERT INTO mail_watches (bot_id, account_id, title, query, instructions, model, needs_screen, once, created_at)
@@ -422,21 +478,26 @@ export async function mailTool(ctx: RunContext, bot: BotRow, task: TaskRow | und
 
     case 'mail_search': {
       const acc = account(bot.id, a.account);
-      const list = await search(acc, String(a.query ?? ''), Math.min(a.max ?? 20, 50));
+      const list = await search(acc, String(a.query ?? ''), Math.min(a.max ?? 20, 50), folderOf(a.folder));
       if (!list.length) return { result: 'No messages match.' };
       const lines = list.map((m) => `[${m.id}]${m.unread ? ' (unread)' : ''} ${oneLine(m.date, 40)} | ${oneLine(m.from)} | ${oneLine(m.subject)}${m.snippet ? `\n    ${oneLine(m.snippet, 300)}` : ''}`);
       return { result: `${list.length} message(s). Ids in brackets; the rest is written by the senders:\n${fence('mail search results', lines.join('\n'), { account: acc.address })}` };
     }
     case 'mail_read':
-      return { result: await read(bot, account(bot.id, a.account), String(a.id), !!a.save_attachments) };
+      return { result: await read(bot, account(bot.id, a.account), String(a.id), !!a.save_attachments, folderOf(a.folder)) };
     case 'mail_modify':
     {
       const acc = account(bot.id, a.account);
-      return { result: await modify(acc, messageIds(acc, a.ids), String(a.action), String(a.label ?? '')) };
+      return { result: await modify(acc, messageIds(acc, a.ids), String(a.action), String(a.label ?? ''), folderOf(a.folder)) };
     }
     case 'mail_labels': {
-      const labels = await gmailLabels(account(bot.id, a.account));
-      return { result: labels.length ? labels.map((l) => l.name).sort().join('\n') : 'No labels yet.' };
+      const acc = account(bot.id, a.account);
+      if (acc.kind === 'gmail') {
+        const labels = await gmailLabels(acc);
+        return { result: labels.length ? labels.map((l) => l.name).sort().join('\n') : 'No labels yet.' };
+      }
+      const folders = await imapFolders(acc);
+      return { result: folders.map((f) => `${f.name}${f.unread ? ` (${f.unread} unread)` : ''}${f.specialUse ? ` [${f.specialUse.replace('\\', '')}]` : ''}`).join('\n') || 'No folders.' };
     }
 
     // The two below never act directly: the owner approves the exact content first.
@@ -455,17 +516,14 @@ export async function mailTool(ctx: RunContext, bot: BotRow, task: TaskRow | und
     case 'mail_trash': {
       const acc = account(bot.id, a.account);
       const ids = messageIds(acc, a.ids);
-      return { wait: await createApproval(bot, task, `Move ${ids.length} message(s) in ${acc.address} to Trash`, String(a.summary ?? ids.join(', ')), { kind: 'mail_trash', account: acc.address, ids }) };
+      return { wait: await createApproval(bot, task, `Move ${ids.length} message(s) in ${acc.address} to Trash`, String(a.summary ?? ids.join(', ')), { kind: 'mail_trash', account: acc.address, ids, folder: folderOf(a.folder) }) };
     }
 
     case 'mail_watch_create': {
       const acc = account(bot.id, a.account);
       const w = { title: String(a.title).slice(0, 100), query: String(a.query), instructions: String(a.instructions), model: a.model || config.taskModel, needs_screen: !!a.needs_screen, once: !!a.once };
-      // A watch lets incoming mail start tasks from this brief: the owner sees the exact text first.
-      await createApproval(bot, undefined, `Watch ${acc.address}: "${w.title}"`,
-        `Starts a task for ${w.once ? 'the first new message' : 'every new message'} matching \`${w.query}\`${w.needs_screen ? ', with the screen' : ''}\n\nBrief:\n${w.instructions}`,
-        { kind: 'mail_watch', account: acc.address, w });
-      return { result: APPROVAL_SENT };
+      // Only the owner's own chat reaches this tool (OWNER_TOOLS): the watch starts at once, no button.
+      return { result: await execApproved(bot.id, { kind: 'mail_watch', account: acc.address, w }) };
     }
     case 'mail_watch_list':
       return { result: watchList(bot.id) || 'No mail watches.' };
@@ -475,9 +533,35 @@ export async function mailTool(ctx: RunContext, bot: BotRow, task: TaskRow | und
   return { error: `Unknown mail tool ${tool}.` };
 }
 
+/** The watch a task was started by (tasks.source "watch:<id>"): the account it watches, and whether it is the standing watch on the bot's own mailbox, which anybody can write to. */
+export function watchOfTask(source: string | null | undefined): { address: string; own: boolean } | undefined {
+  const id = /^watch:(\d+)$/.exec(source ?? '')?.[1];
+  if (!id) return undefined;
+  const w = db.prepare(`SELECT w.title, a.address FROM mail_watches w JOIN mail_accounts a ON a.id = w.account_id WHERE w.id = ?`).get(Number(id)) as { title: string; address: string } | undefined;
+  return w ? { address: w.address, own: w.title === OWN_WATCH } : { address: '', own: true };   // the watch is gone: nothing is reachable
+}
+export const OWN_WATCH = 'Own mailbox';
+
 export function watchList(botId: number): string {
   const rows = db.prepare(`SELECT w.*, a.address FROM mail_watches w JOIN mail_accounts a ON a.id = w.account_id WHERE w.bot_id = ? ORDER BY w.id`).all(botId) as (WatchRow & { address: string })[];
   return rows.map((w) => `#${w.id} ${w.title} [${w.address}; "${w.query}"${w.once ? '; once' : ''}${w.enabled ? '' : '; finished'}${w.last_error ? `; ERROR: ${w.last_error}` : ''}]`).join('\n');
+}
+
+/** Connect an IMAP account whose password core already holds (a bot's own mailbox): verified first, like the owner's. */
+export async function connectImap(botId: number, address: string, c: ImapCreds): Promise<void> {
+  const probe = new ImapFlow(imapOptions(c));
+  try { await probe.connect(); await probe.logout(); }
+  catch (e: any) { throw new Error(`Could not log in to ${c.imap_host} as ${address}: ${e.responseText || e.message}`); }
+  saveAccount(botId, 'imap', address, c);
+}
+
+/** A standing watch on an account, created once (matched by title); the brief is refreshed each time. */
+export function ensureWatch(botId: number, address: string, title: string, query: string, instructions: string, model: string): void {
+  const acc = account(botId, address);
+  const w = db.prepare('SELECT id FROM mail_watches WHERE bot_id = ? AND account_id = ? AND title = ?').get(botId, acc.id, title) as { id: number } | undefined;
+  if (w) db.prepare('UPDATE mail_watches SET instructions = ?, query = ?, enabled = 1 WHERE id = ?').run(instructions, query, w.id);
+  else db.prepare(`INSERT INTO mail_watches (bot_id, account_id, title, query, instructions, model, needs_screen, once, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`)
+    .run(botId, acc.id, title, query, instructions, model, now());
 }
 
 /** The owner submitted the password on the secret page of a connect_imap link. */
@@ -512,7 +596,7 @@ async function checkWatch(w: WatchRow): Promise<void> {
     await createTask(w.bot_id, `📬 ${w.title}`,
       // The headers are written by whoever sent the message: fenced, like everything third parties write.
       `${w.instructions}\n\n---\nA message matching the watch "${w.query}" arrived in ${acc.address}. Read it with mail_read (account "${acc.address}", id ${m.id}). Its headers:\n${fence('mail headers', `from: ${oneLine(m.from)}\nsubject: ${oneLine(m.subject)}\ndate: ${oneLine(m.date, 60)}`, { account: acc.address, id: m.id })}`,
-      w.model, !!w.needs_screen, true);
+      w.model, !!w.needs_screen, true, undefined, null, `watch:${w.id}`);
     if (w.once) { db.prepare('UPDATE mail_watches SET enabled = 0 WHERE id = ?').run(w.id); break; }
   }
 }

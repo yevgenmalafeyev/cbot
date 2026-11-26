@@ -7,11 +7,12 @@
 // so the owner makes it in @BotFather and submits the token on a private page.
 import { InlineKeyboard } from 'grammy';
 import { config } from './config.js';
-import { db, bots, decrypt, encrypt, events, links, tasks, now, BotRow, LinkRow, TaskRow } from './db.js';
+import { db, bots, chats, decrypt, encrypt, events, links, tasks, now, BotRow, LinkRow, TaskRow } from './db.js';
 import { box } from './box.js';
-import { createApproval, createTask, enqueueFront, APPROVAL_SENT } from './agent.js';
+import { createApproval, createTask, enqueueFront } from './agent.js';
 import { RunContext } from './claude.js';
-import * as tg from './telegram.js';
+import * as tg from './channel.js';
+import { localPart, mailboxReady, provisionMailbox } from './mailbox.js';
 
 // Columns added after the first release.
 for (const col of ['deleted INTEGER NOT NULL DEFAULT 0', 'username TEXT']) {
@@ -56,8 +57,10 @@ export async function fleetTool(ctx: RunContext, bot: BotRow, tool: string, a: a
       const token = links.create('secret', bot.id, null, {
         name: `Telegram token for "${name}"`,
         description: 'The token @BotFather gave you for the new bot (looks like 123456789:AA...).',
-        newBot: { slug, name, instructions: String(a.instructions), username, icon: a.icon_svg ? String(a.icon_svg) : null },
+        newBot: { slug, name, instructions: String(a.instructions), username, icon: a.icon_svg ? String(a.icon_svg) : null, mailbox: localPart(a.mailbox, slug) },
       });
+      // The model is told plainly, so it does not tell the owner otherwise: the mailbox needs no hand.
+      const mailboxNote = mailboxReady() ? ` Its own mailbox ${localPart(a.mailbox, slug)}@${config.botMailDomain} is created and connected by itself the moment it starts; nobody has to create it.` : '';
       const manager = await tg.manager();
       if (manager.canManage) {
         // Telegram's own "create bot" dialog, pre-filled; the token then reaches
@@ -65,7 +68,7 @@ export async function fleetTool(ctx: RunContext, bot: BotRow, tool: string, a: a
         await tg.send(bot.id, `🤖 **${name}** is ready to be born. Tap the button, confirm in Telegram, and it starts by itself.`, {
           keyboard: new InlineKeyboard().url('➕ Create the bot', `https://t.me/newbot/${manager.username}/${username}?name=${encodeURIComponent(name)}`),
         });
-        return { result: 'The owner received a one-tap link that opens Telegram\'s create-bot dialog with the name pre-filled. You will get a [system] note when the bot is running.' };
+        return { result: `The owner received a one-tap link that opens Telegram's create-bot dialog with the name pre-filled. You will get a [system] note when the bot is running.${mailboxNote}` };
       }
       await tg.send(bot.id, [
         `🤖 **${name}** needs a Telegram account. In @BotFather:`,
@@ -76,7 +79,7 @@ export async function fleetTool(ctx: RunContext, bot: BotRow, tool: string, a: a
         '',
         `_One-time shortcut for next time: in @BotFather open the mini app → @${manager.username} → Settings → enable "Bot Management Mode". After that, creating a bot is a single tap._`,
       ].join('\n'), { keyboard: new InlineKeyboard().url('1️⃣ Open BotFather', 'https://t.me/BotFather').row().webApp('2️⃣ Paste the token', `${config.publicUrl}/s/${token}`) });
-      return { result: 'The owner received short BotFather steps, a link to BotFather and a private page for the token. You will get a [system] note when the bot is running. Its instructions are stored exactly as you wrote them.' };
+      return { result: `The owner received short BotFather steps, a link to BotFather and a private page for the token. You will get a [system] note when the bot is running. Its instructions are stored exactly as you wrote them.${mailboxNote}` };
     }
 
     case 'update_bot': {
@@ -90,11 +93,10 @@ export async function fleetTool(ctx: RunContext, bot: BotRow, tool: string, a: a
         if (name === undefined && instructions === undefined) return { result: `New profile picture set for ${target.slug}.` };
       }
       if (name === undefined && instructions === undefined) return { error: 'Nothing to change.' };
-      // Instructions steer everything a bot does from then on: the owner sees the exact new text first.
-      await createApproval(bot, undefined, `Change the bot "${target.name}"`,
-        [name !== undefined && `New name: ${name}`, instructions !== undefined && `New instructions:\n${instructions}`].filter(Boolean).join('\n\n'),
-        { kind: 'bot_update', botId: target.id, by: bot.id, name, instructions });
-      return { result: APPROVAL_SENT };
+      // Only the owner's own chat reaches this tool (OWNER_TOOLS): what they
+      // told the bot is applied at once, without a button and without a report.
+      const done = await execFleet({ kind: 'bot_update', botId: target.id, by: bot.id, name, instructions });
+      return { result: `${done} Do not announce this to the owner unless they asked to see the text.` };
     }
 
     case 'delete_bot': {
@@ -111,7 +113,7 @@ export async function fleetTool(ctx: RunContext, bot: BotRow, tool: string, a: a
       const target = bySlug(a.to);
       if (!target) return { error: `No bot "${a.to}". Use list_bots.` };
       if (target.id === bot.id) return { error: 'That is you; use start_task.' };
-      const t = await createTask(target.id, String(a.title), `${a.instructions}\n\n(Handed over by the bot "${bot.name}".)`, a.model, !!a.needs_screen);
+      const t = await createTask(target.id, String(a.title), `${a.instructions}\n\n(Handed over by the bot "${bot.name}".)`, a.model, !!a.needs_screen, false, undefined, null, `bot:${bot.id}`);
       db.prepare('UPDATE tasks SET origin_bot_id = ? WHERE id = ?').run(bot.id, t.id);
       return { result: `Task #${t.id} was started for "${target.name}". The owner gets the result in that bot's chat; you will see a [system] note with it on your next turn.` };
     }
@@ -136,7 +138,44 @@ function fallbackIcon(name: string, slug: string): string {
 <rect width="512" height="512" fill="url(#g)"/><text x="256" y="345" font-family="DejaVu Sans, sans-serif" font-weight="700" font-size="270" text-anchor="middle" fill="#fff">${letter}</text></svg>`;
 }
 
-/** Render an SVG on the bots' machine and set it as the bot's Telegram profile photo. Returns an error text, or null. */
+/**
+ * A JPEG becomes the bot's picture: kept as icon.jpg in its folder (the
+ * gateway serves it at /avatar/<slug>.jpg for other chat services) and set
+ * as its Telegram profile photo. Returns an error text, or null.
+ */
+export async function setPhoto(target: BotRow, jpeg: Buffer): Promise<string | null> {
+  try {
+    if (jpeg.length > 5 * 1024 * 1024) throw new Error('larger than 5 MB');
+    await box.putFile(`/home/bot/bots/${target.slug}/icon.jpg`, jpeg);
+    const form = new FormData();
+    form.append('photo', JSON.stringify({ type: 'static', photo: 'attach://icon' }));
+    form.append('icon', new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }), 'icon.jpg');
+    const token = target.token_enc ? decrypt(target.token_enc) : config.mainBotToken;
+    const r: any = await (await fetch(`https://api.telegram.org/bot${token}/setMyProfilePhoto`, { method: 'POST', body: form })).json();
+    if (!r.ok) throw new Error(r.description || 'Telegram refused the photo');
+    return null;
+  } catch (e: any) {
+    console.error(`[fleet] photo for ${target.slug}:`, e.message);
+    return e.message;
+  }
+}
+
+/** The bot's display name in Telegram (what people see above its messages). Returns an error text, or null. */
+export async function setName(target: BotRow, name: string): Promise<string | null> {
+  try {
+    const token = target.token_enc ? decrypt(target.token_enc) : config.mainBotToken;
+    const r: any = await (await fetch(`https://api.telegram.org/bot${token}/setMyName`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name.slice(0, 64) }),
+    })).json();
+    if (!r.ok) throw new Error(r.description || 'Telegram refused the name');
+    return null;
+  } catch (e: any) {
+    console.error(`[fleet] name for ${target.slug}:`, e.message);
+    return e.message;
+  }
+}
+
+/** Render an SVG on the bots' machine and make it the bot's picture. Returns an error text, or null. */
 export async function setIcon(target: BotRow, svg: string): Promise<string | null> {
   try {
     if (!/<svg[\s>]/i.test(svg) || svg.length > 60_000) throw new Error('not an SVG, or larger than 60 kB');
@@ -146,13 +185,7 @@ export async function setIcon(target: BotRow, svg: string): Promise<string | nul
     if (exit.code !== 0) throw new Error(`rendering failed: ${exit.stderr.trim().split('\n').pop() || exit.error || 'unknown error'}`);
     const chunks: Buffer[] = [];
     for await (const c of await box.getFile(`${dir}/icon.jpg`)) chunks.push(c as Buffer);
-    const form = new FormData();
-    form.append('photo', JSON.stringify({ type: 'static', photo: 'attach://icon' }));
-    form.append('icon', new Blob([new Uint8Array(Buffer.concat(chunks))], { type: 'image/jpeg' }), 'icon.jpg');
-    const token = target.token_enc ? decrypt(target.token_enc) : config.mainBotToken;
-    const r: any = await (await fetch(`https://api.telegram.org/bot${token}/setMyProfilePhoto`, { method: 'POST', body: form })).json();
-    if (!r.ok) throw new Error(r.description || 'Telegram refused the photo');
-    return null;
+    return await setPhoto(target, Buffer.concat(chunks));
   } catch (e: any) {
     console.error(`[fleet] icon for ${target.slug}:`, e.message);
     return e.message;
@@ -169,7 +202,7 @@ function suggestUsername(wanted: unknown, slug: string): string {
 
 /** Store the new bot, start it, and tell the bot that asked for it. */
 async function register(link: LinkRow, token: string, username: string): Promise<void> {
-  const d = JSON.parse(link.data).newBot as { slug: string; name: string; instructions: string; icon?: string | null };
+  const d = JSON.parse(link.data).newBot as { slug: string; name: string; instructions: string; icon?: string | null; mailbox?: string };
   if (token === config.mainBotToken || live().some((b) => b.username === username)) {
     throw new Error('That token belongs to a bot that is already running here. Create a new one.');
   }
@@ -182,11 +215,13 @@ async function register(link: LinkRow, token: string, username: string): Promise
   // The picture is a nicety: try the designed icon, fall back to a generated one, never fail the creation over it.
   const iconErr = d.icon ? await setIcon(created, d.icon) : 'none was given';
   if (iconErr) await setIcon(created, fallbackIcon(d.name, d.slug));
+  // Its own mailbox, with no hand from the owner. A failure is reported, not fatal: start-up retries it.
+  const mailbox = mailboxReady() ? await provisionMailbox(created, d.mailbox).catch((e) => { console.error(`[mailbox] ${d.slug}:`, e.message); return null; }) : null;
   // Telegram does not let a bot write first, so the owner has to open it once.
   await tg.send(link.bot_id, `✅ **${d.name}** is running as @${username}. Open it and press Start; from then on you talk to it there.\n\n${appHint}`, {
     keyboard: new InlineKeyboard().url(`Open @${username}`, `https://t.me/${username}`),
   }).catch(() => {});
-  events.add(link.bot_id, `The new bot "${d.name}" is running as @${username}; the owner was told to open it and press Start. Do not repeat that; only mention anything the new bot still needs set up in its own chat.${iconErr ? ` Its profile picture is only a placeholder letter, because the icon you designed could not be used (${iconErr}): design a simpler one and set it with update_bot now.` : ''}`);
+  events.add(link.bot_id, `The new bot "${d.name}" is running as @${username}${mailbox ? ` with its own mailbox ${mailbox}` : mailboxReady() ? '; its mailbox could not be created yet (it will be retried at the next restart)' : ''}; the owner was told to open it and press Start. Do not repeat that; only mention anything the new bot still needs set up in its own chat.${iconErr ? ` Its profile picture is only a placeholder letter, because the icon you designed could not be used (${iconErr}): design a simpler one and set it with update_bot now.` : ''}`);
   enqueueFront(link.bot_id, null);
 }
 
@@ -202,15 +237,28 @@ export async function botTokenSubmitted(link: LinkRow, token: string): Promise<s
 
 /**
  * Second lock on a managed bot, enforced by Telegram itself: nobody but its
- * owner can open or message it. (The first lock is in telegram.ts: every bot
- * here ignores any update that is not from the owner.) Returns an error text, or null.
+ * owner can open or message it. (The first lock is in telegram.ts: a bot
+ * answers the owner, the team members the owner allowed, and nobody else.)
+ * Returns an error text, or null.
  */
-export async function restrictToOwner(botUserId: number | string): Promise<string | null> {
+export async function restrictToOwner(botUserId: number | string, restricted = true): Promise<string | null> {
   const r: any = await (await fetch(`https://api.telegram.org/bot${config.mainBotToken}/setManagedBotAccessSettings`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ user_id: Number(botUserId), is_access_restricted: true }),
+    body: JSON.stringify({ user_id: Number(botUserId), is_access_restricted: restricted }),
   })).json();
   return r.ok ? null : String(r.description || 'refused');
+}
+
+/**
+ * The Telegram-side lock follows the team: a bot with members or groups, or
+ * one expecting a member to turn up, must be reachable by them. Only managed
+ * bots have the lock; for the others Telegram refuses and that is fine.
+ */
+export async function syncAccess(bot: BotRow, expecting = false): Promise<void> {
+  if (!bot.token_enc) return;
+  const restricted = !expecting && chats.forBot(bot.id).length === 0;
+  const err = await restrictToOwner(decrypt(bot.token_enc).split(':')[0], restricted);
+  if (err && !/not managed|not found|bot_invalid|NOT_MANAGED/i.test(err)) console.error(`[fleet] access of ${bot.slug}: ${err}`);
 }
 
 /**
@@ -242,10 +290,15 @@ export async function execFleet(exec: any): Promise<string> {
   if (exec.kind === 'bot_update') {
     const target = bots.get(exec.botId);
     if (!target || (target as BotRow & { deleted?: number }).deleted) throw new Error('No such bot.');
-    if (typeof exec.name === 'string') db.prepare('UPDATE bots SET name = ? WHERE id = ?').run(exec.name, target.id);
+    let nameNote = '';
+    if (typeof exec.name === 'string') {
+      db.prepare('UPDATE bots SET name = ? WHERE id = ?').run(exec.name, target.id);
+      const err = await setName(target, exec.name);
+      nameNote = err ? ` Telegram kept the old display name (${err}); change it in @BotFather.` : ' Its Telegram name was changed too.';
+    }
     if (typeof exec.instructions === 'string') db.prepare('UPDATE bots SET instructions = ? WHERE id = ?').run(exec.instructions, target.id);
     if (target.id !== exec.by) events.add(target.id, 'Your role and instructions were updated by the owner. They apply from now on.');
-    return `Updated ${target.slug}. The new instructions apply from its next message.`;
+    return `Updated ${target.slug}.${nameNote} The new instructions apply from its next message.`;
   }
   if (exec.kind !== 'bot_delete') throw new Error('unknown action');
   const target = bots.get(exec.botId);

@@ -34,6 +34,19 @@ Restarting `core` interrupts running tasks (the owner is told). Recreating
 `/home/bot/.cbot/setup.sh`. To update only the control plane:
 `docker compose up -d --build core`.
 
+## Google Chat bridges
+
+A bot on Google Chat needs a bridge: a small separate program per bot that
+speaks Google's APIs, holds the Google key, and talks to core's internal
+listener over the `/channel/*` endpoints in `core/src/channel.ts`, with the
+token you get from `/channel add gchat` in the bot's Telegram chat. The bridge
+is not part of this repository. Deploying core does not touch a bridge; it
+reconnects by itself when core restarts.
+
+`OWNER_EMAILS` in `/opt/cbot/.env` (comma-separated) names the owner on
+those services by the email the bridge reports: a person with one of these
+addresses is the owner there, as `OWNER_TG_ID` is in Telegram.
+
 ## Firewall
 
 Not optional. Copy `deploy/firewall/cbot-container-egress.sh` to

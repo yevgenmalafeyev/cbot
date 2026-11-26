@@ -7,6 +7,8 @@ function required(name: string): string {
 export const config = {
   mainBotToken: required('TELEGRAM_BOT_TOKEN'),
   ownerId: Number(required('OWNER_TG_ID')),
+  // The owner on other chat services, by the email the bridge reports (Google Chat): the same standing as in Telegram
+  ownerEmails: (process.env.OWNER_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   publicUrl: required('PUBLIC_URL').replace(/\/$/, ''),
   masterKey: Buffer.from(required('MASTER_KEY'), 'hex'),
   boxdUrl: process.env.BOXD_URL || 'http://box:7070',
@@ -36,6 +38,13 @@ export const config = {
 
   frontModel: process.env.FRONT_MODEL || 'opus',
   taskModel: process.env.TASK_MODEL || 'sonnet',
+  // A chat's session (and a group's "is this for me" judge) is kept as a live
+  // Claude process between turns, so a turn costs the API call and not the
+  // CLI's start (claude.ts). Idle processes go after warmIdleMs. At most warmMax at once (each holds ~300 MB
+  // of the box), the least recently used goes first. WARM_SESSIONS=0: off.
+  warmSessions: process.env.WARM_SESSIONS !== '0',
+  warmIdleMs: Number(process.env.WARM_IDLE_MIN || 20) * 60_000,
+  warmMax: Number(process.env.WARM_MAX || 3),
   // The chat session is resumed indefinitely; compacting it early keeps every
   // turn cheap. Durable facts live in the bot's memory file, not the transcript.
   frontCompactWindow: process.env.FRONT_COMPACT_WINDOW || '150000',
@@ -43,7 +52,10 @@ export const config = {
   // 4 GB box: two Chromes at once is the ceiling
   maxScreens: Number(process.env.MAX_SCREENS || 2),
   remindAfterMs: Number(process.env.REMIND_HOURS || 3) * 3600_000,
+  /** local hours between which nobody is reminded of a waiting request (from-to, over midnight allowed) */
+  remindQuiet: (process.env.REMIND_QUIET || '22-8').split('-').map(Number) as [number, number],
   linkTtlMs: 24 * 3600_000,
+  pageTtlMs: 30 * 86400_000,
   telegramFileLimit: 49 * 1024 * 1024,
 
   // A bot's memory file is loaded into every session: keep it short. Past the
@@ -53,6 +65,22 @@ export const config = {
   // remembered (memory file, skills) without touching the chat session.
   memoryReview: process.env.MEMORY_REVIEW !== '0',
   memoryReviewModel: process.env.MEMORY_REVIEW_MODEL || 'haiku',
+  // A group the bot listens in: what was said there is written into the memory
+  // file by a digest pass once both thresholds are met (that many unseen
+  // messages, and that long since the memory last saw the group), and by the
+  // chat session itself whenever the bot is addressed there.
+  digestMessages: Number(process.env.GROUP_DIGEST_MESSAGES || 50),
+  digestMs: Number(process.env.GROUP_DIGEST_MINUTES || 60) * 60_000,
+  digestModel: process.env.GROUP_DIGEST_MODEL || 'sonnet',
+  // Untagged group messages are judged by a quick tool-less session (address.ts):
+  // meant for the bot, maybe, or talk among people.
+  addressModel: process.env.ADDRESS_MODEL || 'haiku',
+  // A mailbox per bot on the owner's mailcow (mailbox.ts): the API and the
+  // domain the addresses are under, and the host the bots' IMAP/SMTP talk to.
+  mailcowApiUrl: (process.env.MAILCOW_API_URL || '').replace(/\/$/, ''),
+  mailcowApiKey: process.env.MAILCOW_API_KEY || '',
+  botMailDomain: (process.env.BOT_MAIL_DOMAIN || '').toLowerCase(),
+  botMailHost: (process.env.BOT_MAIL_HOST || '').toLowerCase(),
   // A run nobody asked for (schedule, mail watch) does not wait on the owner
   // forever: an unanswered approval is denied, an unanswered question dropped.
   unattendedAnswerMs: Number(process.env.UNATTENDED_ANSWER_HOURS || 12) * 3600_000,

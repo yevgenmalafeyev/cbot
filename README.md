@@ -20,14 +20,35 @@ exactly one Telegram account: yours.
   a button that opens the bot's live desktop inside Telegram. You do the step,
   tap "I'm done, go on", and it continues.
 - **Asks before it acts.** Spending money, sending anything in your name,
-  posting publicly and deleting data all wait for an Approve / Deny tap. So do
-  new schedules, mail watches and changes to a bot's standing instructions.
+  posting publicly, deleting data and sending or trashing mail all wait for
+  an Approve / Deny tap. What you set up in your own chat (a schedule, a mail
+  watch, a change to a bot's instructions) applies at once.
 - **Secrets it never sees.** Passwords are entered on a one-time private page,
   stored encrypted, and typed into login forms by the control plane itself;
-  the agent's machine is never handed the value.
+  the agent's machine is never handed the value. For APIs, a task writes
+  `{{secret:NAME}}` in an `http_request` and the control plane fills it in,
+  for the one host that secret is bound to. A bot that registers somewhere
+  makes its own strong password the same way, without seeing it.
 - **Mail.** Gmail (API) and any IMAP/SMTP mailbox, any number per bot. A mail
   watch starts a task only when a matching message arrives. Disconnecting a
-  Gmail account also revokes the bot's access at Google.
+  Gmail account also revokes the bot's access at Google. With a
+  [mailcow](https://mailcow.email) server of yours, every bot also gets its
+  own mailbox (`MAILCOW_API_URL`, `MAILCOW_API_KEY`, `BOT_MAIL_DOMAIN`,
+  `BOT_MAIL_HOST`), which it gives when it registers somewhere.
+- **A team.** You can let other people talk to a bot in their own chats and
+  have it listen in a group, where it remembers what is discussed and answers
+  when it is tagged or clearly meant. Who a bot listens to is yours alone to
+  decide (`/allow`, `/revoke`, `/team`); a stranger gets no answer and you are
+  asked once. Work asked for by the team cannot touch your mailboxes or stored
+  secrets until you send `/trust <id>` for that chat.
+- **Google Chat.** A bot can also talk with your team in a Google Workspace
+  through a bridge, a separate program that is not part of this repository
+  (`core/src/channel.ts` is the door it uses); you are recognised there by
+  `OWNER_EMAILS`.
+- **Pages.** A bot can publish a report or a small site at an unguessable
+  address (`publish_page`), good for 30 days.
+- **Usage.** The Mini App shows what each bot and model used this week and
+  how that compares with your subscription's limits.
 - **Tap to answer.** Whenever a bot asks you something with a few likely
   answers, they come as buttons under its message; a tap is your reply.
 - **A like is an answer.** React 👍 to a bot's message and it takes that as a
@@ -138,14 +159,19 @@ passwords, and lets it read arbitrary web pages and email. That is the point,
 and it is also the risk.
 
 - A stored secret never leaves `core`: `core` types it on the bot's screen
-  itself, and only for the task you entered it for, or after you approve that
-  use with a button. An agent hijacked by something it read can still see
-  whatever is typed on its own screen, so this protects the secret store, not
-  a secret you have just let a hijacked task use.
-- Sessions in the box are not isolated from each other, so `core` does not
-  trust them: schedules, mail watches, changes to a bot's instructions,
-  sending and trashing mail and deleting a bot all happen only after you
-  approve the exact content with a button. Starting a one-off task does not.
+  itself. A bot types without asking only the secrets you entered for it or
+  it generated; another bot's secret needs your tap once. An agent hijacked
+  by something it read can still see whatever is typed on its own screen, so
+  this protects the secret store, not a secret that bot already uses.
+- Sessions in the box are not isolated from each other, and a session's word
+  that "the owner asked" proves nothing. Sending and trashing mail, deleting
+  a bot and whatever widens who a bot listens to are done by `core` only
+  after your tap, or when `core`'s own record of your messages shows you
+  asked. Schedules, mail watches and a bot's instructions change at once from
+  your chat: a hijacked session could change them too.
+- A mail to a bot's own mailbox starts a task, and anybody can write there.
+  That task works in that one mailbox only and types no stored secret
+  without your tap, but it does read what the mail says.
 - A screen-driven agent cannot be technically prevented from clicking "Send"
   on a web page; for actions in the browser, approvals are a rule the agent
   follows.

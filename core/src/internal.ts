@@ -5,6 +5,8 @@ import http from 'node:http';
 import { config } from './config.js';
 import { runTokens } from './claude.js';
 import { exitChanged, toolCall, waitRequest } from './agent.js';
+import { channels } from './db.js';
+import { bridgeRequest } from './channel.js';
 
 function body(req: http.IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -25,7 +27,14 @@ export function startInternal(): void {
         exitChanged(!!(await body(req)).office);
         return reply(200, {});
       }
-      const ctx = runTokens.get((req.headers.authorization ?? '').replace(/^Bearer /, ''));
+      const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+      // a bridge to another chat service (channel.ts), authenticated by the token the owner made for it
+      if (req.url?.startsWith('/channel/')) {
+        const ch = bearer && channels.auth(bearer);
+        if (!ch) return reply(401, { error: 'unknown channel token' });
+        return bridgeRequest(req, res, ch);
+      }
+      const ctx = runTokens.get(bearer);
       if (!ctx) return reply(401, { error: 'unknown run token' });
       const b = await body(req);
       if (req.method === 'POST' && req.url === '/internal/call') return reply(200, await toolCall(ctx, String(b.tool), b.args ?? {}));
