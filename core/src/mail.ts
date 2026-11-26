@@ -334,13 +334,16 @@ async function send(a: AccountRow, m: OutMail): Promise<string> {
       headers.References = [...(Array.isArray(parsed.references) ? parsed.references : parsed.references ? [parsed.references] : []), parsed.messageId].join(' ');
     }
   }
-  const message = { from: a.address, to: m.to, cc: m.cc, bcc: m.bcc, subject: m.subject, text: m.body, headers, attachments };
+  // Text only, and nodemailer may not read files or URLs on its own: a body or an attachment given as
+  // {path} or {href} would be read here in core, where the keys are, and mailed out.
+  const message = { from: a.address, to: m.to, cc: m.cc, bcc: m.bcc, subject: String(m.subject ?? ''), text: String(m.body ?? ''), headers, attachments,
+    disableFileAccess: true, disableUrlAccess: true };
   if (a.kind === 'gmail') {
     const raw = await new MailComposer(message).compile().build();
     await gmail(a, '/messages/send', { method: 'POST', body: { raw: raw.toString('base64url'), ...(threadId ? { threadId } : {}) } });
   } else {
     const c = creds<ImapCreds>(a);
-    await nodemailer.createTransport({ host: c.smtp_host, port: c.smtp_port, secure: c.smtp_port === 465, requireTLS: c.smtp_port !== 465, auth: { user: c.username, pass: c.password } })
+    await nodemailer.createTransport({ disableFileAccess: true, disableUrlAccess: true, host: c.smtp_host, port: c.smtp_port, secure: c.smtp_port === 465, requireTLS: c.smtp_port !== 465, auth: { user: c.username, pass: c.password } })
       .sendMail(message);
   }
   return `Sent from ${a.address} to ${m.to}.`;
@@ -438,8 +441,13 @@ export async function mailTool(ctx: RunContext, bot: BotRow, task: TaskRow | und
 
     // The two below never act directly: the owner approves the exact content first.
     case 'mail_send': {
+      // Checked here, not only in the box: the owner approves what the card shows, so every part must be the text it shows.
+      if (typeof a.subject !== 'string' || typeof a.body !== 'string') return { error: 'subject and body must be plain text.' };
+      if (a.reply_to_id !== undefined && a.reply_to_id !== null && typeof a.reply_to_id !== 'string') return { error: 'reply_to_id must be a message id.' };
+      if (a.attachments !== undefined && a.attachments !== null && !(Array.isArray(a.attachments) && a.attachments.length <= 20 && a.attachments.every((x: unknown) => typeof x === 'string'))) return { error: 'attachments must be a list of file paths under /home/bot.' };
+      if (!addresses(a.to, 'to')) return { error: 'to is missing.' };
       const acc = account(bot.id, a.account);
-      const mail: OutMail = { to: addresses(a.to, 'to')!, cc: addresses(a.cc, 'cc'), bcc: addresses(a.bcc, 'bcc'), subject: a.subject, body: a.body, reply_to_id: a.reply_to_id, attachments: a.attachments };
+      const mail: OutMail = { to: addresses(a.to, 'to')!, cc: addresses(a.cc, 'cc'), bcc: addresses(a.bcc, 'bcc'), subject: a.subject, body: a.body, reply_to_id: a.reply_to_id || undefined, attachments: a.attachments ?? undefined };
       const details = [`From: ${acc.address}`, `To: ${mail.to}`, ...(mail.cc ? [`Cc: ${mail.cc}`] : []), ...(mail.bcc ? [`Bcc: ${mail.bcc}`] : []),
         `Subject: ${mail.subject}`, ...(mail.attachments?.length ? [`Attachments: ${mail.attachments.map((p) => path.basename(p)).join(', ')}`] : []), '', mail.body].join('\n');
       return { wait: await createApproval(bot, task, `Send this email${mail.reply_to_id ? ' (a reply)' : ''}`, details, { kind: 'mail_send', account: acc.address, mail }) };
